@@ -29,6 +29,8 @@
 
 using namespace llvm;
 
+extern cl::opt<bool> UseVPUStack;
+
 static cl::opt<bool> DisableCostPerUse("riscv-disable-cost-per-use",
                                        cl::init(false), cl::Hidden);
 static cl::opt<bool>
@@ -145,6 +147,9 @@ BitVector RISCVRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   // variable-sized objects at runtime.
   if (TFI->hasBP(MF))
     markSuperRegs(Reserved, RISCVABI::getBPReg()); // bp
+  // Reserve s11 as the VPU stack pointer for scalable vector objects.
+  if (UseVPUStack && Subtarget.hasVInstructions())
+    markSuperRegs(Reserved, RISCV::X27_H); // s11
 
   // Additionally reserve dummy register used to form the register pair
   // beginning with 'x0' for instructions that take register pairs.

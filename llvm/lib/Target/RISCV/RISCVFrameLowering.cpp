@@ -28,9 +28,16 @@
 
 #include <algorithm>
 
+#include "llvm/Support/CommandLine.h"
+
 #define DEBUG_TYPE "riscv-frame"
 
 using namespace llvm;
+
+cl::opt<bool> UseVPUStack(
+    "riscv-vpu-stack",
+    cl::desc("Use separate stack pointer (s11) for scalable vector objects"),
+    cl::init(false));
 
 static Align getABIStackAlignment(RISCVABI::ABI ABI) {
   if (ABI == RISCVABI::ABI_ILP32E)
@@ -678,9 +685,10 @@ void RISCVFrameLowering::allocateAndProbeStackForRVV(
     CFIBuilder.buildDefCFARegister(SPReg);
   }
 
-  // SUB SP, SP, T1
-  BuildMI(MBB, MBBI, DL, TII->get(RISCV::SUB), SPReg)
-      .addReg(SPReg)
+  // Subtract the total RVV size from the RVV stack pointer.
+  Register RVVSPReg = UseVPUStack ? RISCV::X27 : SPReg;
+  BuildMI(MBB, MBBI, DL, TII->get(RISCV::SUB), RVVSPReg)
+      .addReg(RVVSPReg)
       .addReg(TargetReg)
       .setMIFlag(Flag);
 
@@ -688,7 +696,7 @@ void RISCVFrameLowering::allocateAndProbeStackForRVV(
   if (DynAllocation) {
     BuildMI(MBB, MBBI, DL, TII->get(STI.is64Bit() ? RISCV::SD : RISCV::SW))
         .addReg(RISCV::X0)
-        .addReg(SPReg)
+        .addReg(RVVSPReg)
         .addImm(0)
         .setMIFlags(MachineInstr::FrameSetup);
   }
@@ -1153,6 +1161,7 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
   }
 
   if (RVVStackSize) {
+    Register RVVSPReg = UseVPUStack ? RISCV::X27 : SPReg;
     if (NeedProbe) {
       allocateAndProbeStackForRVV(MF, MBB, MBBI, DL, RVVStackSize,
                                   MachineInstr::FrameSetup,
@@ -1160,12 +1169,13 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
     } else {
       // We must keep the stack pointer aligned through any intermediate
       // updates.
-      RI->adjustReg(MBB, MBBI, DL, SPReg, SPReg,
+      RI->adjustReg(MBB, MBBI, DL, RVVSPReg, RVVSPReg,
                     StackOffset::getScalable(-RVVStackSize),
                     MachineInstr::FrameSetup, getStackAlign());
     }
 
-    if (NeedsDwarfCFI && !hasFP(MF)) {
+    // TODO: DWARF CFI not yet implemented for s11-based RVV stack.
+    if (!UseVPUStack && NeedsDwarfCFI && !hasFP(MF)) {
       // Emit .cfi_def_cfa_expression "sp + StackSize + RVVStackSize * vlenb".
       CFIBuilder.insertCFIInst(createDefCFAExpression(
           *RI, SPReg,
@@ -1298,14 +1308,16 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
   bool RestoreSPFromFP = RI->hasStackRealignment(MF) ||
                          MFI.hasVarSizedObjects() || !hasReservedCallFrame(MF);
   if (RVVStackSize) {
-    // If RestoreSPFromFP the stack pointer will be restored using the frame
-    // pointer value.
-    if (!RestoreSPFromFP)
-      RI->adjustReg(MBB, FirstScalarCSRRestoreInsn, DL, SPReg, SPReg,
+    Register RVVSPReg = UseVPUStack ? RISCV::X27 : SPReg;
+    // If RestoreSPFromFP the scalar stack pointer will be restored using the
+    // frame pointer value. s11 always needs explicit restoration.
+    if (UseVPUStack || !RestoreSPFromFP)
+      RI->adjustReg(MBB, FirstScalarCSRRestoreInsn, DL, RVVSPReg, RVVSPReg,
                     StackOffset::getScalable(RVVStackSize),
                     MachineInstr::FrameDestroy, getStackAlign());
 
-    if (NeedsDwarfCFI) {
+    // TODO: DWARF CFI not yet implemented for s11-based RVV stack.
+    if (!UseVPUStack && NeedsDwarfCFI) {
       if (!hasFP(MF))
         CFIBuilder.buildDefCFA(SPReg, RealStackSize);
       emitCalleeSavedRVVEpilogCFI(MBB, FirstScalarCSRRestoreInsn);
@@ -1459,6 +1471,11 @@ RISCVFrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
                                    MFI.getOffsetAdjustment());
   } else if (StackID == TargetStackID::ScalableVector) {
     Offset = StackOffset::getScalable(MFI.getObjectOffset(FI));
+    if (UseVPUStack) {
+      FrameReg = RISCV::X27; // s11
+      Offset += StackOffset::getScalable(RVFI->getRVVStackSize());
+      return Offset;
+    }
   }
 
   uint64_t FirstSPAdjustAmount = getFirstSPAdjustAmount(MF);
@@ -2544,18 +2561,23 @@ static void emitStackProbeInline(MachineBasicBlock::iterator MBBI, DebugLoc DL,
   // ScratchReg = ProbeSize
   TII->movImm(MBB, MBBI, DL, ScratchReg, ProbeSize, Flags);
 
+  // When UseVPUStack is enabled and this is an RVV probe, walk s11 instead
+  // of SP.
+  Register ProbeSPReg = (UseVPUStack && IsRVV) ? RISCV::X27 : SPReg;
+
   // LoopTest:
-  //   SUB SP, SP, ProbeSize
-  BuildMI(*LoopTestMBB, LoopTestMBB->end(), DL, TII->get(RISCV::SUB), SPReg)
-      .addReg(SPReg)
+  //   SUB ProbeSPReg, ProbeSPReg, ProbeSize
+  BuildMI(*LoopTestMBB, LoopTestMBB->end(), DL, TII->get(RISCV::SUB),
+          ProbeSPReg)
+      .addReg(ProbeSPReg)
       .addReg(ScratchReg)
       .setMIFlags(Flags);
 
-  //   s[d|w] zero, 0(sp)
+  //   s[d|w] zero, 0(ProbeSPReg)
   BuildMI(*LoopTestMBB, LoopTestMBB->end(), DL,
           TII->get(IsRV64 ? RISCV::SD : RISCV::SW))
       .addReg(RISCV::X0)
-      .addReg(SPReg)
+      .addReg(ProbeSPReg)
       .addImm(0)
       .setMIFlags(Flags);
 
