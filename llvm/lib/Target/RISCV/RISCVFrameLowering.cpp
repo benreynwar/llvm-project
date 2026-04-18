@@ -1607,8 +1607,11 @@ RISCVFrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
     if (MFI.isFixedObjectIndex(FI)) {
       assert(!RI->hasStackRealignment(MF) &&
              "Can't index across variable sized realign");
-      Offset += StackOffset::get(getStackSizeWithRVVPadding(MF),
-                                 RVFI->getRVVStackSize());
+      // When UseVPUStack is enabled the RVV section lives on s11, so the
+      // scalar SP adjustment does not include RVVStackSize and the scalable
+      // component must be omitted from fixed-object (e.g. varargs) offsets.
+      uint64_t ScalableAdj = UseVPUStack ? 0 : RVFI->getRVVStackSize();
+      Offset += StackOffset::get(getStackSizeWithRVVPadding(MF), ScalableAdj);
     } else {
       Offset += StackOffset::getFixed(MFI.getStackSize());
     }
